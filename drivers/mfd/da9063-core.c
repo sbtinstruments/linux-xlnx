@@ -293,6 +293,71 @@ static int da9063_read_rtc(struct da9063 *da9063, time64_t *now)
 	return 0;
 }
 
+/* 2000-01-01, the floor of the count's year field */
+#define DA9063_RTC_COUNT_FLOOR		946684800LL
+/* One tick of the one-second count, plus margin */
+#define DA9063_RTC_COUNT_START_MS	2500
+#define DA9063_RTC_COUNT_POLL_MS	50
+
+/*
+ * An RTC that lost its count (RTC_READ clear, so da9063_read_rtc says
+ * -EAGAIN) cannot arm the restart alarm, and the restart falls back to
+ * POWERDOWN mode, which strands about 3 % of warm restarts (sbt/sbtos#106).
+ * The image never writes the count from scratch, so once lost it stays lost.
+ *
+ * The alarm needs a running count, not the true time. So write the system
+ * time, as hwclock --systohc does, and wait for the count to read back as
+ * valid and to tick past what was written. A count that never ticks (a
+ * stopped 32 kHz oscillator) would never match the alarm, and the board
+ * would stay dark on every restart, so that falls back too.
+ */
+static int da9063_start_rtc_count(struct da9063 *da9063, time64_t *now)
+{
+	unsigned long timeout;
+	u8 count[DA9063_RTC_LEN];
+	struct rtc_time tm;
+	time64_t start;
+	int ret;
+
+	start = max_t(time64_t, ktime_get_real_seconds(),
+		      DA9063_RTC_COUNT_FLOOR);
+	rtc_time64_to_tm(start, &tm);
+	if (tm.tm_year - 100 > DA9063_COUNT_YEAR_MASK)
+		return -ERANGE;
+
+	count[DA9063_RTC_SEC] = tm.tm_sec;
+	count[DA9063_RTC_MIN] = tm.tm_min;
+	count[DA9063_RTC_HOUR] = tm.tm_hour;
+	count[DA9063_RTC_DAY] = tm.tm_mday;
+	count[DA9063_RTC_MONTH] = tm.tm_mon + 1;
+	count[DA9063_RTC_YEAR] = tm.tm_year - 100;
+
+	/* The same write as the RTC driver's set_time */
+	ret = regmap_bulk_write(da9063->regmap, DA9063_REG_COUNT_S, count,
+				DA9063_RTC_LEN);
+	if (ret < 0)
+		return ret;
+
+	timeout = jiffies + msecs_to_jiffies(DA9063_RTC_COUNT_START_MS);
+	do {
+		msleep(DA9063_RTC_COUNT_POLL_MS);
+		ret = da9063_read_rtc(da9063, now);
+		if (ret == 0 && *now > start) {
+			dev_warn(da9063->dev,
+				 "The RTC had lost its count, so it now counts from %ptR\n",
+				 &tm);
+			return 0;
+		}
+		if (ret < 0 && ret != -EAGAIN)
+			return ret;
+	} while (time_before(jiffies, timeout));
+
+	dev_warn(da9063->dev, "The RTC count %s within %d ms of writing it\n",
+		 ret == -EAGAIN ? "did not become valid" : "did not tick",
+		 DA9063_RTC_COUNT_START_MS);
+	return ret == -EAGAIN ? -EAGAIN : -ETIME;
+}
+
 static int da9063_arm_restart_alarm(struct da9063 *da9063)
 {
 	static const u8 mask[DA9063_RTC_LEN] = {
@@ -309,6 +374,8 @@ static int da9063_arm_restart_alarm(struct da9063 *da9063)
 	int ret, i;
 
 	ret = da9063_read_rtc(da9063, &now);
+	if (ret == -EAGAIN)
+		ret = da9063_start_rtc_count(da9063, &now);
 	if (ret < 0)
 		return ret;
 
@@ -549,6 +616,29 @@ static int da9063_clear_fault_log(struct da9063 *da9063)
 	return ret;
 }
 
+/*
+ * Say at boot when the RTC holds no valid count, so a board whose RTC lost
+ * it shows in its log, not only when a warm restart falls back to POWERDOWN
+ * mode (sbt/sbtos#106).
+ */
+static void da9063_check_rtc_count(struct da9063 *da9063)
+{
+	time64_t now;
+	int ret;
+
+	if (da9063->type != PMIC_TYPE_DA9063 ||
+	    da9063->variant_code == PMIC_DA9063_AD)
+		return;
+
+	ret = da9063_read_rtc(da9063, &now);
+	if (ret == -EAGAIN)
+		dev_warn(da9063->dev,
+			 "The RTC holds no valid count, so the next warm restart sets it from the system time\n");
+	else if (ret < 0)
+		dev_warn(da9063->dev, "Failed to read the RTC count: %d\n",
+			 ret);
+}
+
 int da9063_device_init(struct da9063 *da9063, unsigned int irq)
 {
 	int ret;
@@ -637,6 +727,8 @@ int da9063_device_init(struct da9063 *da9063, unsigned int irq)
 			dev_err(da9063->dev, "Failed to register restart handler\n");
 			return ret;
 		}
+
+		da9063_check_rtc_count(da9063);
 	}
 
 	return ret;
