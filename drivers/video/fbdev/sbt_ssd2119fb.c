@@ -87,8 +87,14 @@ struct sbt_ssd2119 {
 	struct completion done;
 	/* The transfer in flight, under defio.lock */
 	bool sending;
-	size_t sending_len;
+	unsigned int sending_start; /* its lines, both included */
+	unsigned int sending_end;
 	u32 sending_count; /* ENGINE_COUNT before it */
+	/*
+	 * An update failed, and none has worked since. Under defio.lock. Its
+	 * lines are dirty again, so the next update includes them.
+	 */
+	bool unsent;
 	spinlock_t dirty_lock; /* the dirty lines that fb ops mark */
 	unsigned int dirty_start;
 	unsigned int dirty_end;
@@ -154,57 +160,113 @@ static void sbt_ssd2119_dma_done(void *data)
 	complete(&par->done);
 }
 
-/* Wait for the transfer in flight, if any, to end. Under defio.lock. */
-static void sbt_ssd2119_finish(struct sbt_ssd2119 *par)
+/* Mark lines @start to @end, both included, dirty */
+static void sbt_ssd2119_mark(struct sbt_ssd2119 *par, unsigned int start,
+			     unsigned int end)
 {
-	size_t len = par->sending_len;
+	spin_lock(&par->dirty_lock);
+	par->dirty_start = min(par->dirty_start, start);
+	par->dirty_end = max(par->dirty_end, end);
+	spin_unlock(&par->dirty_lock);
+}
+
+/* Widen @start and @end to the dirty lines, and mark every line clean */
+static void sbt_ssd2119_take(struct sbt_ssd2119 *par, unsigned int *start,
+			     unsigned int *end)
+{
+	spin_lock(&par->dirty_lock);
+	*start = min(*start, par->dirty_start);
+	*end = max(*end, par->dirty_end);
+	par->dirty_start = SSD2119_HEIGHT - 1;
+	par->dirty_end = 0;
+	spin_unlock(&par->dirty_lock);
+}
+
+/*
+ * Lines @start to @end did not reach the panel. The next update sends them
+ * again, as they are in the framebuffer by then. This schedules no update, so
+ * a broken engine is not retried in a loop. Under defio.lock.
+ */
+static void sbt_ssd2119_lost(struct sbt_ssd2119 *par, unsigned int start,
+			     unsigned int end)
+{
+	sbt_ssd2119_mark(par, start, end);
+	par->unsent = true;
+}
+
+/*
+ * Wait for the transfer in flight, if any, to end. On an error, its lines are
+ * dirty again. Under defio.lock.
+ */
+static int sbt_ssd2119_finish(struct sbt_ssd2119 *par)
+{
+	size_t len = (par->sending_end - par->sending_start + 1) *
+		     SSD2119_LINE_LENGTH;
 	unsigned long timeout;
 	u32 count;
+	int ret;
 
 	if (!par->sending)
-		return;
+		return 0;
 	par->sending = false;
 
 	timeout = usecs_to_jiffies(engine_timeout_us(par, len));
 	if (!wait_for_completion_timeout(&par->done, timeout)) {
 		dev_err_ratelimited(par->dev, "the pixel DMA timed out\n");
+		/*
+		 * Terminating polls up to 1 s for the DMA to halt, and it
+		 * can't while the engine takes no pixels. So have the engine
+		 * take them first. The reset below drops what it still holds.
+		 */
+		engine_reset(par);
 		dmaengine_terminate_sync(par->chan);
+		ret = -ETIMEDOUT;
 		goto reset;
 	}
 	/* The DMA is done once the engine took the last word, not sent it */
-	if (engine_wait_idle(par, 4))
+	ret = engine_wait_idle(par, 4);
+	if (ret)
 		goto reset;
 	count = engine_read(par, ENGINE_COUNT) - par->sending_count;
-	if (count != len)
+	if (count != len) {
 		dev_err_ratelimited(par->dev, "the engine sent %u of %zu bytes\n",
 				    count, len);
-	return;
+		ret = -EIO;
+		goto lost;
+	}
+	/* Every update includes the lines lost before it */
+	par->unsent = false;
+	return 0;
 
 reset:
 	engine_reset(par);
+lost:
+	sbt_ssd2119_lost(par, par->sending_start, par->sending_end);
+	return ret;
 }
 
 /*
  * Start sending lines @start to @end, both included, to the panel. Under
- * defio.lock. It returns once the DMA runs; sbt_ssd2119_finish waits for it.
+ * defio.lock, with no transfer in flight. It returns once the DMA runs;
+ * sbt_ssd2119_finish waits for it. On an error, no line was sent.
  */
-static void sbt_ssd2119_update(struct sbt_ssd2119 *par, unsigned int start,
-			       unsigned int end)
+static int sbt_ssd2119_update(struct sbt_ssd2119 *par, unsigned int start,
+			      unsigned int end)
 {
 	size_t offset = start * SSD2119_LINE_LENGTH;
 	size_t len = (end - start + 1) * SSD2119_LINE_LENGTH;
 	struct dma_async_tx_descriptor *desc;
 	dma_cookie_t cookie;
-
-	sbt_ssd2119_finish(par);
+	int ret;
 
 	/* Three registers of four bytes each fit the FIFO */
 	engine_write_reg(par, SSD2119_REG_X, 0);
 	engine_write_reg(par, SSD2119_REG_Y, start);
 	engine_write_reg(par, SSD2119_REG_GRAM, 0);
-	if (engine_wait_idle(par, 12)) {
+	ret = engine_wait_idle(par, 12);
+	if (ret) {
 		engine_reset(par);
-		return;
+		return ret;
 	}
 
 	memcpy(par->dmabuf + offset, par->vmem + offset, len);
@@ -215,7 +277,7 @@ static void sbt_ssd2119_update(struct sbt_ssd2119 *par, unsigned int start,
 					   DMA_PREP_INTERRUPT);
 	if (!desc) {
 		dev_err_ratelimited(par->dev, "cannot prepare the pixel DMA\n");
-		return;
+		return -EIO;
 	}
 	reinit_completion(&par->done);
 	desc->callback = sbt_ssd2119_dma_done;
@@ -224,26 +286,23 @@ static void sbt_ssd2119_update(struct sbt_ssd2119 *par, unsigned int start,
 	cookie = dmaengine_submit(desc);
 	if (dma_submit_error(cookie)) {
 		dev_err_ratelimited(par->dev, "cannot submit the pixel DMA\n");
-		return;
+		return dma_submit_error(cookie);
 	}
 	dma_async_issue_pending(par->chan);
 	par->sending = true;
-	par->sending_len = len;
+	par->sending_start = start;
+	par->sending_end = end;
+	return 0;
 }
 
 static void sbt_ssd2119_mkdirty(struct fb_info *info, unsigned int y,
 				unsigned int height)
 {
 	struct sbt_ssd2119 *par = info->par;
-	unsigned int end;
 
 	if (!height || y >= SSD2119_HEIGHT)
 		return;
-	end = min(y + height - 1, SSD2119_HEIGHT - 1U);
-	spin_lock(&par->dirty_lock);
-	par->dirty_start = min(par->dirty_start, y);
-	par->dirty_end = max(par->dirty_end, end);
-	spin_unlock(&par->dirty_lock);
+	sbt_ssd2119_mark(par, y, min(y + height - 1, SSD2119_HEIGHT - 1U));
 	schedule_delayed_work(&info->deferred_work, par->defio.delay);
 }
 
@@ -252,18 +311,14 @@ static void sbt_ssd2119_deferred_io(struct fb_info *info,
 {
 	struct sbt_ssd2119 *par = info->par;
 	struct fb_deferred_io_pageref *pageref;
-	unsigned int start, end;
+	unsigned int start = SSD2119_HEIGHT - 1;
+	unsigned int end = 0;
 
 	/* Resuming sends the whole screen */
 	if (par->paused)
 		return;
 
-	spin_lock(&par->dirty_lock);
-	start = par->dirty_start;
-	end = par->dirty_end;
-	par->dirty_start = SSD2119_HEIGHT - 1;
-	par->dirty_end = 0;
-	spin_unlock(&par->dirty_lock);
+	sbt_ssd2119_take(par, &start, &end);
 
 	list_for_each_entry(pageref, pagereflist, list) {
 		start = min_t(unsigned int, start,
@@ -275,7 +330,11 @@ static void sbt_ssd2119_deferred_io(struct fb_info *info,
 	}
 	if (start > end)
 		return;
-	sbt_ssd2119_update(par, start, end);
+	/* If the last transfer failed, this one sends its lines too */
+	if (sbt_ssd2119_finish(par))
+		sbt_ssd2119_take(par, &start, &end);
+	if (sbt_ssd2119_update(par, start, end))
+		sbt_ssd2119_lost(par, start, end);
 }
 
 static ssize_t sbt_ssd2119_write(struct fb_info *info, const char __user *buf,
@@ -382,8 +441,38 @@ static ssize_t sck_divider_store(struct device *dev,
  */
 static DEVICE_ATTR_RW(sck_divider);
 
+/*
+ * "0" if every line drawn so far reached the engine and was sent, "1" if some
+ * were not (sbt/drupe#114). fsync does not wait for the transfer, so it cannot
+ * say. A program that reads "1" draws or calls fsync to send them again.
+ *
+ * A read runs the update that waits, if any, and waits for its transfer. At
+ * the product's 50 MHz that takes about 0.15 s at most, with a stuck engine. A
+ * good transfer alone takes longer at a slow sck_divider, and so does a read.
+ */
+static ssize_t unsent_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct sbt_ssd2119 *par = dev_get_drvdata(dev);
+	bool unsent;
+
+	flush_delayed_work(&par->info->deferred_work);
+	mutex_lock(&par->defio.lock);
+	if (par->paused) {
+		/* Nothing is sent until the FPGA image is back */
+		unsent = true;
+	} else {
+		sbt_ssd2119_finish(par);
+		unsent = par->unsent;
+	}
+	mutex_unlock(&par->defio.lock);
+	return sysfs_emit(buf, "%d\n", unsent);
+}
+static DEVICE_ATTR_RO(unsent);
+
 static struct attribute *sbt_ssd2119_attrs[] = {
 	&dev_attr_sck_divider.attr,
+	&dev_attr_unsent.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(sbt_ssd2119);
@@ -454,7 +543,8 @@ static void sbt_ssd2119_pl_resume(struct fpga_mgr_pl_hook *hook)
 		engine_write(par, ENGINE_DIV, par->div);
 		engine_reset(par);
 		par->paused = false;
-		sbt_ssd2119_update(par, 0, SSD2119_HEIGHT - 1);
+		if (sbt_ssd2119_update(par, 0, SSD2119_HEIGHT - 1))
+			sbt_ssd2119_lost(par, 0, SSD2119_HEIGHT - 1);
 	}
 	mutex_unlock(&par->defio.lock);
 	if (par->backlight) {
